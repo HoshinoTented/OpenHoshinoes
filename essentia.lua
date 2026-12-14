@@ -3,6 +3,8 @@
 -- + 一个转运器, aspectContainerSide 侧放置带有安瓿的容器, fakePlayerSide 侧放置活化工作台 (并配置右键 + 红石控制)
 -- + 一个红石 IO, rsOutputSide 侧放置活化工作台
 -- + 一个 ME 控制器/接口, 连接到适配器
+--
+-- 使用 Ctrl + Alt + C 中断程序
 
 local term = require("term")
 local sides = require("sides")
@@ -11,16 +13,23 @@ local component = require("component")
 local me_component = "me_interface"
 
 --#region 配置
+-- 源质安瓿容器的方向(相对于转运器)
 local aspectContainerSide = sides.top
+-- 活化工作台的方向(相对于转运器)
 local fakePlayerSide = sides.north
+-- 红石组件的输出方向(相对于红石 UI)
 local rsOutputSide = sides.top
--- 具体数量取决于安瓿数量, 每个超过 1 的安瓿会额外维护 0.5 * cap 的源质数量
+-- gt 蜂箱, 可以为 nil, 如果非 nil, 那么会在轮次有 plan 时保证其开启, 并且在所有要素符合要求后关闭
+local gtBeehouseSide = nil
+
+-- 具体数量取决于安瓿数量, 每个超过 1 的安瓿会额外维护 extra_cap 的源质数量
 -- 不过仍然是具有最少数量源质的要素优先补充
 -- TODO: 扩展到 2 个 cap, 一个是最低要求, 第二个是最高要求, 优先补充最低要求不满足的要素
 -- 如果所有要素都满足最低要求, 那么再补充不满足最高要求的要素
 local cap = 1024
 -- 超过 1 的安瓿会额外提供多少最低限度要求
 local extra_cap = 512
+
 local ampoulusId = 4346
 -- 检查轮次之间的间隔, 不能低于 11
 local loop_delay = 60
@@ -54,6 +63,8 @@ DEBUG = false
 ---@field cap number
 ---@field amountInNet number AE 中的源质数量
 Aspect = { aspect = "aer", size = 0, slot = 1, cap = 1024, amountInNet = 0, }
+
+--#region Helper
 
 ---@param aspect Aspect
 ---@param amountInNet number
@@ -143,6 +154,35 @@ local function get_aspects()
     return result
 end
 
+---@param f fun(transposer: any, aspect_container: any, fake_player: any): any
+local function with_transposer(f)
+    local t = transposer()
+
+    if t == nil then
+        return false
+    end
+
+    -- 不要用 getStackInSlot, 那个会抛异常
+    local am, am_reason = t.getAllStacks(aspectContainerSide)
+    local fp, fp_reason = t.getAllStacks(fakePlayerSide)
+
+    if fp == nil then
+        print("Fake player not found: " .. (fp_reason or "nil"))
+        return false
+    end
+
+    if am == nil then
+        print("Aspect container not found: " .. (am_reason or "nil"))
+        return false
+    end
+
+    return f(t, am, fp)
+end
+
+--#endregion Helper
+
+--#region UI
+
 --- 在 do_plan 时调用, 记录网络中源质数量
 ---@param plan Aspect
 ---@param reset boolean 是否重置 diffHistory
@@ -158,6 +198,97 @@ local function record_diff(plan, reset)
     table.insert(aspectHistory, plan.amountInNet)
 end
 
+---计算 history 中正变化的数值并求平均
+---@param history integer[]
+---@param window integer 最多取最后 window 个变化 (也就是 window + 1 个 history 数据)
+---@return integer "返回平均变化"
+local function avg_speed(history, window)
+    if #history <= 1 then
+        return 0
+    end
+
+    local last = history[1]
+    -- 一个正整数列表, 表示每次的增量
+    local diffs = {}
+
+    for i = 2, #history do
+        local v = history[i]
+
+        if last <= v then
+            table.insert(diffs, v - last)
+        end
+
+        -- 如果 last <= v, 那么这是个正变化
+        -- 否则, last = v, 因为后续的 v 是基于这个 v 进行变化的
+
+        last = v
+    end
+
+    local sum = 0
+    local num = 0
+
+    for i = 0, window - 1 do
+        local idx = #diffs - i
+
+        if idx < 1 then
+            break
+        end
+
+        local value = diffs[idx]
+
+        sum = sum + value
+        num = num + 1
+    end
+
+    if num == 0 then
+        return 0
+    else
+        return sum / num
+    end
+end
+
+-- 渲染信息界面
+---@param current Aspect
+local function render_info(current)
+    if not DEBUG then
+        -- get_plan 会打印 debug
+        term.clear()
+    end
+
+    if lastAspect == nil then
+        print("上一个要素: none")
+    else
+        print("上一个要素: " .. lastAspect.aspect)
+        print("在网络中有 x" .. lastAspect.amountInNet)
+    end
+
+    print("当前要素: " .. current.aspect)
+    print("在网络中有 x" .. current.amountInNet)
+
+    print("当前源质已经检查了 " .. #aspectHistory .. " 次")
+    print("平均增长速度: " .. avg_speed(aspectHistory, aspectHistoryWindow) .. " 每 " .. loop_delay .. " 秒")
+
+    print()
+
+    print("日志:")
+end
+
+--#endregion UI
+
+--#region GT Beehousing
+
+-- 确保 gt 机器处于 `enable` 状态
+---@param enable boolean 是否开启机器
+local function beehousing_switch(enable)
+    if gtBeehouseSide == nil then
+        return false
+    end
+end
+
+--#endregion GT Beehousing
+
+--#region Core
+
 ---获取下一步计划
 ---@returns Aspect
 local function get_plan()
@@ -171,11 +302,8 @@ local function get_plan()
     -- 一个从 get_aspects 里返回的数组的对象
     ---@type Aspect?
     local lowAspect = nil
-    -- ae 中对应源质的数量
-    ---@type number?
-    local lowAmount = nil
 
-    -- TODO: 为了避免在两个低要素之间互相切换, 设置如果当前工作没有满足 caps 就不换要素
+    -- 为了避免在两个低要素之间互相切换, 设置如果当前工作没有满足 caps 就不换要素
     -- 先找 lastAspect 的要素
     if lastAspect ~= nil then
         if DEBUG then
@@ -230,48 +358,21 @@ local function get_plan()
             end
 
             -- 如果网络内的源质不满足最低要求, 并且它目前是更需要补充的源质
-            local isLow = amountInNet < aspect.cap and (lowAmount == nil or amountInNet < lowAmount)
+            local isLow = amountInNet < aspect.cap and (lowAspect == nil or amountInNet < lowAspect.amountInNet)
 
             if isLow then
                 lowAspect = copy_aspect(aspect, amountInNet);
-                lowAmount = amountInNet;
             end
         end
     end
 
-    if lowAspect == nil or lowAmount == nil then
+    if lowAspect == nil then
         print("No aspect needs to restore")
         return nil
     end
 
     return lowAspect;
 end
-
----@param f fun(transposer: any, aspect_container: any, fake_player: any): any
-local function with_transposer(f)
-    local t = transposer()
-
-    if t == nil then
-        return false
-    end
-
-    -- 不要用 getStackInSlot, 那个会抛异常
-    local am, am_reason = t.getAllStacks(aspectContainerSide)
-    local fp, fp_reason = t.getAllStacks(fakePlayerSide)
-
-    if fp == nil then
-        print("Fake player not found: " .. (fp_reason or "nil"))
-        return false
-    end
-
-    if am == nil then
-        print("Aspect container not found: " .. (am_reason or "nil"))
-        return false
-    end
-
-    return f(t, am, fp)
-end
-
 ---清空活化工作台库存
 ---@param plan Aspect? 将活化工作台库存转移到 `plan.slot`, 如果为 nil 或者该 slot 不兼容则转移到一个空 slot
 ---@return boolean "是否成功"
@@ -369,7 +470,7 @@ local function do_plan_aux(plan, t, am, fp)
     end
 
     if DEBUG then
-        print("Swaped item: " .. slot .. " <-> " .. 1)
+        print("Item swapped: " .. slot)
     end
 
     -- need time for fake player to act
@@ -412,81 +513,17 @@ local function do_plan(plan)
     end)
 end
 
-local function avg_speed(history, window)
-    if #history == 0 or #history == 1 then
-        return 0
-    end
-
-    local last = history[1]
-    -- 一个正整数列表, 表示每次的增量
-    local diffs = {}
-
-    for i = 2, #history do
-        local v = history[i]
-        local skip = false
-
-        if last > v then
-            skip = true
-        end
-
-        if not skip then
-            table.insert(diffs, v - last)
-            last = v
-        end
-    end
-
-    local sum = 0
-    local num = 0
-
-    for i = 0, window - 1 do
-        local idx = #diffs - i
-
-        if idx < 1 then
-            break
-        end
-
-        local value = diffs[idx]
-
-        sum = sum + value
-        num = num + 1
-    end
-
-    if num == 0 then
-        return 0
-    else
-        return sum / num
-    end
-end
-
--- 渲染信息界面
----@param current Aspect
-local function render_info(current)
-    term.clear()
-
-    if lastAspect == nil then
-        print("上一个要素: none")
-    else
-        print("上一个要素: " .. lastAspect.aspect)
-        print("在网络中有 x" .. lastAspect.amountInNet)
-    end
-
-    print("当前要素: " .. current.aspect)
-    print("在网络中有 x" .. current.amountInNet)
-
-    print("当前源质已经检查了 " .. #aspectHistory .. " 次")
-    print("平均增长速度: " .. avg_speed(aspectHistory, aspectHistoryWindow) .. " 每 " .. loop_delay .. " 秒")
-
-    print()
-
-    print("日志:")
-end
+--#endregion Core
 
 local function run()
     local failInRow = 0
     while true do
+        term.clear()
+
         local plan = get_plan()
+        -- plan != nil -> if success, 如果无 plan 则 true
         local success = false
-        local skipSleep = false
+        local skip_sleep = false
 
         if plan ~= nil then
             local changed = lastAspect == nil or lastAspect.aspect ~= plan.aspect
@@ -494,23 +531,29 @@ local function run()
             render_info(plan)
             record_diff(plan, changed)
 
+            beehousing_switch(true)
+
             if not changed then
                 if DEBUG then
                     print("Duplicated plan, skip")
-                    -- get_plan 即使返回相同要素的 aspect 也不保证 table 相等
-                    lastAspect = plan;
-                    success = true
-                    skipSleep = false
                 end
+
+                -- get_plan 即使返回相同要素的 aspect 也不保证 table 相等
+                lastAspect = plan;
+                success = true
+                skip_sleep = false
             else
                 print("Aspect: " .. plan.aspect .. " at slot " .. plan.slot)
                 success = do_plan(plan);
-                skipSleep = not success
+                skip_sleep = not success
             end
         else
-            print("Fail to get plan, do nothing")
+            print("No plan, do nothing")
+
+            beehousing_switch(false)
+
             success = true
-            skipSleep = false
+            skip_sleep = false
         end
 
         if not success then
@@ -521,13 +564,13 @@ local function run()
                 failInRow = failInRow + 1
             else
                 print("Fail 3 times in a row, no retry")
-                skipSleep = false
+                skip_sleep = false
             end
         else
             failInRow = 0
         end
 
-        if not skipSleep then
+        if not skip_sleep then
             os.sleep(loop_delay - 10)
         end
     end

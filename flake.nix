@@ -27,6 +27,7 @@
         devShell = pkgs.mkShell {
           buildInputs = with pkgs; [
             vsc
+            lua
           ];
         };
       }
