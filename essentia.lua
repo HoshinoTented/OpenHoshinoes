@@ -10,29 +10,31 @@ local term = require("term")
 local sides = require("sides")
 local component = require("component")
 -- 用来与 ae 交互的组件, 取决于适配器接上的是 me 接口 ("me_interface") 还是 me 控制器 ("me_controller")
-local me_component = "me_interface"
+me_component = "me_interface"
 
 --#region 配置
 -- 源质安瓿容器的方向(相对于转运器)
-local aspectContainerSide = sides.top
+aspectContainerSide = sides.top
 -- 活化工作台的方向(相对于转运器)
-local fakePlayerSide = sides.north
+fakePlayerSide = sides.north
 -- 红石组件的输出方向(相对于红石 UI)
-local rsOutputSide = sides.top
--- gt 蜂箱, 可以为 nil, 如果非 nil, 那么会在轮次有 plan 时保证其开启, 并且在所有要素符合要求后关闭
-local gtBeehouseSide = nil
+rsOutputSide = sides.top
+-- gt 蜂箱, 如果为 true 那么会在轮次有 plan 时保证其开启, 并且在所有要素符合要求后关闭
+-- 之后再支持 address, 默认取 "gt_machine", 所以 adapter 不能接到两个 gt_machine 上
+-- 注意沥水器也被视为 gt_machine
+gtBeehouse = false
 
 -- 具体数量取决于安瓿数量, 每个超过 1 的安瓿会额外维护 extra_cap 的源质数量
 -- 不过仍然是具有最少数量源质的要素优先补充
 -- TODO: 扩展到 2 个 cap, 一个是最低要求, 第二个是最高要求, 优先补充最低要求不满足的要素
 -- 如果所有要素都满足最低要求, 那么再补充不满足最高要求的要素
-local cap = 1024
+cap = 1024
 -- 超过 1 的安瓿会额外提供多少最低限度要求
-local extra_cap = 512
+extra_cap = 512
 
 local ampoulusId = 4346
 -- 检查轮次之间的间隔, 不能低于 11
-local loop_delay = 60
+loop_delay = 60
 
 --#endregion
 
@@ -159,7 +161,7 @@ local function with_transposer(f)
     local t = transposer()
 
     if t == nil then
-        return false
+        return nil
     end
 
     -- 不要用 getStackInSlot, 那个会抛异常
@@ -168,12 +170,12 @@ local function with_transposer(f)
 
     if fp == nil then
         print("Fake player not found: " .. (fp_reason or "nil"))
-        return false
+        return nil
     end
 
     if am == nil then
         print("Aspect container not found: " .. (am_reason or "nil"))
-        return false
+        return nil
     end
 
     return f(t, am, fp)
@@ -280,9 +282,23 @@ end
 -- 确保 gt 机器处于 `enable` 状态
 ---@param enable boolean 是否开启机器
 local function beehousing_switch(enable)
-    if gtBeehouseSide == nil then
+    if not gtBeehouse then
         return false
     end
+
+    local beehouse = component["gt_machine"]
+
+    if beehouse == nil then
+        return false
+    end
+
+    if beehouse.isWorkAllowed() ~= enable then
+        print("GT Beehousing enabled: " .. tostring(enable))
+
+        beehouse.setWorkAllowed(enable)
+    end
+
+    return true
 end
 
 --#endregion GT Beehousing
@@ -469,9 +485,7 @@ local function do_plan_aux(plan, t, am, fp)
         return false
     end
 
-    if DEBUG then
-        print("Item swapped: " .. slot)
-    end
+    print("Item swapped: " .. slot)
 
     -- need time for fake player to act
     os.sleep(5)
@@ -484,9 +498,7 @@ local function do_plan_aux(plan, t, am, fp)
         return false
     end
 
-    if DEBUG then
-        print("Pulse triggered")
-    end
+    print("Pulse triggered")
 
     lastAspect = plan
 
@@ -496,9 +508,7 @@ local function do_plan_aux(plan, t, am, fp)
     -- 清空活化工作台库存
     success = clear_fake_player(plan)
 
-    if DEBUG then
-        print("Fake player inventory cleared: " .. tostring(success))
-    end
+    print("Fake player inventory cleared: " .. tostring(success))
 
     if not success then
         return false
@@ -513,12 +523,42 @@ local function do_plan(plan)
     end)
 end
 
+local function validate()
+    local r = with_transposer(function (t, am, fp) return {} end)
+    if r == nil then
+        return false
+    end
+
+    r = AE()
+    if r == nil then
+        return false
+    end
+
+    if gtBeehouse then
+        local beehouse = component["gt_machine"]
+        local name = beehouse.getName()
+        if name ~= "basicmachine.industrialapiary" then
+            print("Connected gt machine is not industrial apiary, may check?")
+            return false
+        end
+    end
+
+    return true
+end
+
 --#endregion Core
 
 local function run()
+    if not validate() then
+        return
+    end
+
+
     local failInRow = 0
     while true do
-        term.clear()
+        if not DEBUG then
+            term.clear()
+        end
 
         local plan = get_plan()
         -- plan != nil -> if success, 如果无 plan 则 true
@@ -529,6 +569,7 @@ local function run()
             local changed = lastAspect == nil or lastAspect.aspect ~= plan.aspect
 
             render_info(plan)
+            -- 考虑放到 info 上面?
             record_diff(plan, changed)
 
             beehousing_switch(true)
@@ -544,7 +585,7 @@ local function run()
                 skip_sleep = false
             else
                 print("Aspect: " .. plan.aspect .. " at slot " .. plan.slot)
-                success = do_plan(plan);
+                success = do_plan(plan) or false;
                 skip_sleep = not success
             end
         else
